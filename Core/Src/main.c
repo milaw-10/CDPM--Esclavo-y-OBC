@@ -60,6 +60,7 @@ char tx_buf[100];
 // ===== Rele de las etapas de TX =====
 // El pin se configura en CubeMX como GPIO_Output con User Label "RELE"
 #define RELE_ACTIVO_BAJO  0       // 1 si el modulo de rele se activa con nivel bajo
+volatile uint8_t rele_estado = 0; // 1 = TX activa, 0 = TX cortada
 
 // ===== LoRa =====
 LoRa myLoRa;
@@ -81,10 +82,31 @@ const uint8_t ESCLAVO_ID = 0x01;  // ID de este esclavo
 const uint8_t MAESTRO_ID = 0x00;  // ID del maestro
 
 // Variables para la trama:
-uint8_t voltaje = 3;
+uint8_t voltaje = 4;
 uint8_t corriente = 2;
-uint8_t potencia = 6;
+uint8_t potencia = 60;
 uint8_t temperatura = 30;
+
+// ===== Housekeeping (HK) =====
+// Se toma 1 paquete por minuto y se guarda en un buffer circular en RAM.
+// La OBC los va pidiendo (comando HK) cuando la TX esta activa y confirma cada uno (HKACK).
+#define HK_PERIODO_MS   5000UL   // 1 paquete por minuto (req. 1.4). Para probar: 5000UL
+#define HK_BUF_SIZE     128       // 128 paquetes = ~2 h de autonomia a 1 paquete/min
+
+typedef struct {
+  uint16_t seq;     // numero de secuencia
+  uint32_t t_s;     // segundos desde el arranque del STM32
+  uint16_t v, i, p, t;
+  uint8_t  rele;    // estado del rele (TX) cuando se tomo el paquete
+} hk_packet_t;
+
+hk_packet_t hk_buf[HK_BUF_SIZE];
+uint16_t hk_head = 0;        // proximo lugar donde escribir
+uint16_t hk_tail = 0;        // paquete mas viejo
+uint16_t hk_count = 0;       // paquetes almacenados
+uint16_t hk_seq = 0;         // contador de secuencia
+uint32_t hk_overflow = 0;    // paquetes pisados por buffer lleno
+uint32_t hk_ultimo_ms = 0;
 
 // Declaracion de funciones
 uint8_t is_valid_packet(uint8_t* data, uint8_t length);
@@ -96,6 +118,9 @@ void procesar_comando_esclavo(uint8_t* buffer, uint8_t length);
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 void set_rele(uint8_t on);
+void hk_tarea(void);
+void hk_enviar_mas_antiguo(void);
+void hk_confirmar(uint16_t seq);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -266,6 +291,7 @@ int main(void)
       __enable_irq();
 
       int val;
+      unsigned int seq;
 
       if (strcmp(cmd_local, "MED") == 0)
       {
@@ -280,9 +306,22 @@ int main(void)
         // La OBC ordena encender (1) o apagar (0) las etapas de TX
         set_rele(val != 0);
       }
+      else if (strcmp(cmd_local, "HK") == 0)
+      {
+        // La OBC pide el paquete de housekeeping mas viejo
+        hk_enviar_mas_antiguo();
+      }
+      else if (sscanf(cmd_local, "HKACK,%u", &seq) == 1)
+      {
+        // La OBC confirma que recibio bien ese paquete: se libera del buffer
+        hk_confirmar((uint16_t)seq);
+      }
 
       HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);   // parpadea el LED
     }
+
+    /* ---------- Housekeeping: toma de muestras periodica ---------- */
+    hk_tarea();
   }
   /* USER CODE END 3 */
 }
@@ -331,8 +370,84 @@ void SystemClock_Config(void)
 /* Activa o desactiva el rele de las etapas de TX */
 void set_rele(uint8_t on)
 {
+  rele_estado = on ? 1 : 0;
   uint8_t nivel = RELE_ACTIVO_BAJO ? !on : on;
   HAL_GPIO_WritePin(RELE_GPIO_Port, RELE_Pin, nivel ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* ===================== HOUSEKEEPING ===================== */
+
+/* Checksum XOR de un string (estilo NMEA) */
+static uint8_t hk_xor(const char *s)
+{
+  uint8_t x = 0;
+  while (*s) x ^= (uint8_t)*s++;
+  return x;
+}
+
+/* Toma una muestra y la guarda en el buffer circular (siempre, haya TX o no) */
+static void hk_guardar(void)
+{
+  hk_packet_t *pk = &hk_buf[hk_head];
+  pk->seq  = hk_seq++;
+  pk->t_s  = HAL_GetTick() / 1000UL;
+  pk->v    = voltaje;
+  pk->i    = corriente;
+  pk->p    = potencia;
+  pk->t    = temperatura;
+  pk->rele = rele_estado;
+
+  hk_head = (hk_head + 1) % HK_BUF_SIZE;
+  if (hk_count == HK_BUF_SIZE)
+  {
+    hk_tail = (hk_tail + 1) % HK_BUF_SIZE;   // buffer lleno: se pisa el mas viejo
+    hk_overflow++;
+  }
+  else
+  {
+    hk_count++;
+  }
+}
+
+/* Llamar en el lazo principal: guarda 1 paquete cada HK_PERIODO_MS */
+void hk_tarea(void)
+{
+  if (HAL_GetTick() - hk_ultimo_ms >= HK_PERIODO_MS)
+  {
+    hk_ultimo_ms = HAL_GetTick();
+    hk_guardar();
+  }
+}
+
+/* Responde al comando HK con el paquete mas viejo SIN borrarlo.
+   Formato: $HK,<pendientes>,<seq>,<t_s>,<v>,<i>,<p>,<t>,<rele>*<XOR hex>
+   Si no hay nada guardado responde NOHK. */
+void hk_enviar_mas_antiguo(void)
+{
+  if (hk_count == 0)
+  {
+    HAL_UART_Transmit(&huart2, (uint8_t *)"NOHK\r\n", 6, 100);
+    return;
+  }
+
+  hk_packet_t *pk = &hk_buf[hk_tail];
+  char payload[64];
+  snprintf(payload, sizeof(payload), "HK,%u,%u,%lu,%u,%u,%u,%u,%u",
+           hk_count, pk->seq, (unsigned long)pk->t_s,
+           pk->v, pk->i, pk->p, pk->t, pk->rele);
+
+  int n = snprintf(tx_buf, sizeof(tx_buf), "$%s*%02X\r\n", payload, hk_xor(payload));
+  HAL_UART_Transmit(&huart2, (uint8_t *)tx_buf, n, 100);
+}
+
+/* Comando HKACK,<seq>: borra el paquete mas viejo solo si coincide la secuencia */
+void hk_confirmar(uint16_t seq)
+{
+  if (hk_count > 0 && hk_buf[hk_tail].seq == seq)
+  {
+    hk_tail = (hk_tail + 1) % HK_BUF_SIZE;
+    hk_count--;
+  }
 }
 
 /* Interrupcion del DIO0 del LoRa: solo marca el flag (sin bloquear en la ISR) */
